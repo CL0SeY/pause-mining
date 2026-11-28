@@ -46,41 +46,106 @@ state_lock = asyncio.Lock()
 resume_task: asyncio.Task | None = None
 is_paused = False
 active_requests = 0
+SWEEP_INTERVAL = 5  # re-suspend respawned miners this often while paused
+sweep_task: asyncio.Task | None = None
 
 
-def toggle_miners(suspend: bool) -> None:
-    action = "Suspend" if suspend else "Resume"
-    found = False
+def _miner_procs():
+    # Yield live miner processes as (pid, name, create_time) tuples.
     for proc in psutil.process_iter(["pid", "name"]):
         try:
             name = (proc.info["name"] or "").lower()
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
         if name in MINER_EXES:
-            found = True
-            handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, proc.info["pid"])
+            try:
+                ctime = proc.create_time()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            yield proc.info["pid"], name, ctime
+
+
+# pid -> create_time for miners WE suspended. NtSuspendProcess is counted:
+# each suspend needs a matching resume, so never suspend a pid twice.
+# create_time guards against PID reuse after a miner exits.
+suspended: dict[int, float] = {}
+
+
+def _nt(fn, pid: int, name: str, action: str) -> bool:
+    handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
+    if not handle:
+        log.warning("%s %s (pid %d): OpenProcess failed", action, name, pid)
+        return False
+    try:
+        status = fn(handle)
+        if status != 0:
+            log.warning("%s %s (pid %d) failed: NTSTATUS 0x%08X", action, name, pid, status & 0xFFFFFFFF)
+            return False
+        log.info("%sd %s (pid %d)", "Suspende" if action == "Suspend" else "Resume", name, pid)
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def toggle_miners(suspend: bool) -> None:
+    if suspend:
+        for pid, name, ctime in _miner_procs():
+            if suspended.get(pid) == ctime:
+                continue  # already frozen by us; re-suspending would stack the count
+            if _nt(ntdll.NtSuspendProcess, pid, name, "Suspend"):
+                suspended[pid] = ctime
+    else:
+        for pid, name, ctime in _miner_procs():
+            if suspended.get(pid) not in (None, ctime):
+                suspended.pop(pid, None)  # pid reused by a fresh process; old entry stale
+            if pid not in suspended:
+                # Not ours (e.g. leftover from an unclean stop): one resume is a no-op if running.
+                _nt(ntdll.NtResumeProcess, pid, name, "Resume")
+        for pid, ctime in list(suspended.items()):
+            handle = kernel32.OpenProcess(PROCESS_SUSPEND_RESUME, False, pid)
             if not handle:
-                log.warning("%s %s (pid %d): OpenProcess failed", action, name, proc.info["pid"])
+                suspended.pop(pid, None)  # exited while frozen; nothing to resume
                 continue
             try:
-                fn = ntdll.NtSuspendProcess if suspend else ntdll.NtResumeProcess
-                status = fn(handle)
+                status = ntdll.NtResumeProcess(handle)
                 if status != 0:
-                    log.warning("%s %s (pid %d) failed: NTSTATUS 0x%08X", action, name, proc.info["pid"], status & 0xFFFFFFFF)
+                    log.warning("Resume pid %d failed: NTSTATUS 0x%08X", pid, status & 0xFFFFFFFF)
                 else:
-                    log.info("%sed %s (pid %d)", action.rstrip("e") or action, name, proc.info["pid"])
+                    log.info("Resumed pid %d", pid)
             finally:
                 kernel32.CloseHandle(handle)
-    if not found:
-        log.info("%s: no miner process running (%s)", action, ", ".join(sorted(MINER_EXES)))
+            suspended.pop(pid, None)
+
+
+async def _sweep_loop() -> None:
+    # Kryptex respawns suspended miners under new PIDs; re-freeze strays
+    # until the idle cooldown resumes everything.
+    try:
+        while True:
+            await asyncio.sleep(SWEEP_INTERVAL)
+            async with state_lock:
+                paused = is_paused and active_requests > 0
+            if paused:
+                await asyncio.to_thread(toggle_miners, True)
+    except asyncio.CancelledError:
+        pass
 
 
 async def pause_miners() -> None:
-    global is_paused
+    global is_paused, sweep_task
     async with state_lock:
         if not is_paused:
             await asyncio.to_thread(toggle_miners, True)
             is_paused = True
+        if sweep_task is None or sweep_task.done():
+            sweep_task = asyncio.create_task(_sweep_loop())
+
+
+async def _stop_sweep() -> None:
+    global sweep_task
+    if sweep_task is not None:
+        sweep_task.cancel()
+        sweep_task = None
 
 
 async def schedule_resume() -> None:
@@ -91,6 +156,7 @@ async def schedule_resume() -> None:
             if active_requests == 0 and is_paused:
                 await asyncio.to_thread(toggle_miners, False)
                 is_paused = False
+                await _stop_sweep()
     except asyncio.CancelledError:
         pass
 
@@ -105,6 +171,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         # Graceful stop (Ctrl+C / service stop): never leave miners frozen.
+        await _stop_sweep()
         toggle_miners(suspend=False)
         await app.state.client.aclose()
 
