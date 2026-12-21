@@ -1,4 +1,3 @@
-"""Reverse proxy in front of Unsloth Desktop (127.0.0.1:8888) that suspends
 Kryptex miner processes during LLM inference and resumes them after idle.
 
 Run as Administrator (OpenProcess needs PROCESS_SUSPEND_RESUME).
@@ -17,7 +16,6 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 UNSLOTH_URL = "http://127.0.0.1:8888"  # Settings -> API in Unsloth Desktop
 PROXY_HOST = "0.0.0.0"
-PROXY_PORT = 8080
 IDLE_TIMEOUT = 120  # seconds of no inference before resuming miners (2 min)
 MINER_EXES = {
     "srbminer-multi.exe",  # vanilla SRBMiner (handoff name)
