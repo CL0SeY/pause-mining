@@ -1,3 +1,4 @@
+"""Reverse proxy in front of an upstream LLM API (127.0.0.1:UPSTREAM_PORT) that suspends
 Kryptex miner processes during LLM inference and resumes them after idle.
 
 Run as Administrator (OpenProcess needs PROCESS_SUSPEND_RESUME).
@@ -6,6 +7,7 @@ Run as Administrator (OpenProcess needs PROCESS_SUSPEND_RESUME).
 import asyncio
 import ctypes
 import logging
+import os
 from contextlib import asynccontextmanager
 
 import httpx
@@ -14,8 +16,10 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-UNSLOTH_URL = "http://127.0.0.1:8888"  # Settings -> API in Unsloth Desktop
 PROXY_HOST = "0.0.0.0"
+PROXY_PORT = int(os.environ.get("PROXY_PORT", "8080"))
+UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "8081"))
+UPSTREAM_URL = f"http://127.0.0.1:{UPSTREAM_PORT}"
 IDLE_TIMEOUT = 120  # seconds of no inference before resuming miners (2 min)
 MINER_EXES = {
     "srbminer-multi.exe",  # vanilla SRBMiner (handoff name)
@@ -23,6 +27,7 @@ MINER_EXES = {
     "kryptex_peakminer.exe",  # observed on this rig (PIDs 17556/22572)
     "kryptex_srbminer.exe",  # Kryptex-prefixed variant, if it appears
     "kryptex_xmrig.exe", # xmr mining, it affects the whole system anyway
+    "kryptex_SRBMiner-MULTI.exe",
 }
 INFERENCE_KEYWORDS = ("completions", "messages", "embeddings")
 
@@ -164,7 +169,7 @@ async def lifespan(app: FastAPI):
     # Unfreeze leftovers from an unclean stop: suspended processes stay
     # suspended after the proxy dies, so always start unpaused.
     toggle_miners(suspend=False)
-    app.state.client = httpx.AsyncClient(base_url=UNSLOTH_URL, timeout=None)
+    app.state.client = httpx.AsyncClient(base_url=UPSTREAM_URL, timeout=None)
     try:
         yield
     finally:
@@ -174,7 +179,7 @@ async def lifespan(app: FastAPI):
         await app.state.client.aclose()
 
 
-app = FastAPI(title="Unsloth Miner Proxy", lifespan=lifespan)
+app = FastAPI(title="Miner Proxy", lifespan=lifespan)
 
 
 @app.get("/_proxy/status")
@@ -211,7 +216,7 @@ async def proxy(request: Request, path: str):
                 active_requests -= 1
                 if active_requests == 0:
                     resume_task = asyncio.create_task(schedule_resume())
-        return JSONResponse({"error": f"cannot reach Unsloth at {UNSLOTH_URL}"}, status_code=502)
+        return JSONResponse({"error": f"cannot reach upstream at {UPSTREAM_URL}"}, status_code=502)
 
     async def stream_and_cleanup():
         global resume_task, active_requests
