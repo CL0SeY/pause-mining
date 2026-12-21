@@ -29,7 +29,14 @@ MINER_EXES = {
     "kryptex_xmrig.exe", # xmr mining, it affects the whole system anyway
     "kryptex_SRBMiner-MULTI.exe",
 }
-INFERENCE_KEYWORDS = ("completions", "messages", "embeddings")
+INFERENCE_PATH_SUFFIXES = ("/chat/completions", "/completions", "/messages",
+                           "/embeddings", "/responses")
+
+def is_model_call(method: str, path: str) -> bool:
+    # Only POSTs to inference endpoints run the model; GETs (models list,
+    # health, static assets like service-worker.js) and other methods must
+    # not pause miners.
+    return method == "POST" and path.rstrip("/").endswith(INFERENCE_PATH_SUFFIXES)
 
 # Hop-by-hop / framing headers must not be forwarded with a streamed body.
 SKIP_HEADERS = {
@@ -192,7 +199,7 @@ async def proxy_status():
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
 async def proxy(request: Request, path: str):
     global resume_task, active_requests
-    is_inference = any(k in path for k in INFERENCE_KEYWORDS)
+    is_inference = is_model_call(request.method, path)
 
     if is_inference:
         async with state_lock:

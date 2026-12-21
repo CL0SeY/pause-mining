@@ -5,7 +5,7 @@ Reverse proxy that pauses Kryptex miners while the upstream LLM API is doing inf
 ## How it works
 
 - Listens on `:8080`, forwards everything to the upstream API at `127.0.0.1:8081` (configurable via `UPSTREAM_PORT`).
-- Any request path containing `completions`, `messages`, or `embeddings` counts as inference → `NtSuspendProcess` on known miner EXEs, immediately.
+- Only `POST` requests to model-call endpoints (`/chat/completions`, `/completions`, `/messages`, `/embeddings`, `/responses`) pause miners → `NtSuspendProcess` on known miner EXEs, immediately. `GET`s (models list, health, static assets) never pause.
 - Non-inference requests (models list, health checks) pass through without touching miners.
 - After the last inference stream closes, waits `IDLE_TIMEOUT` (120 s) with zero active inference requests, then `NtResumeProcess`.
 - Tracks concurrent inference requests (`active_requests`), so overlapping chat/completion calls can't trigger an early resume.
@@ -72,11 +72,11 @@ Ports are set in `start.bat` (`PROXY_PORT` / `UPSTREAM_PORT` env vars) or by set
 | `PROXY_HOST` / `PROXY_PORT` | `0.0.0.0` / `8080` (from `PROXY_PORT`) | where the proxy listens |
 | `IDLE_TIMEOUT` | `120` | idle seconds before resume |
 | `MINER_EXES` | see table | EXE names to suspend |
-| `INFERENCE_KEYWORDS` | `completions`, `messages`, `embeddings` | path substrings that count as inference |
+| `INFERENCE_PATH_SUFFIXES` | `/chat/completions`, `/completions`, `/messages`, `/embeddings`, `/responses` | `POST` path suffixes that count as model calls |
 
 ## Troubleshooting
 
 - `OpenProcess failed` in logs → not running as Admin. Restart terminal as Administrator.
 - `cannot reach upstream at ...` (HTTP 502) → upstream API isn't running or port changed; fix `UPSTREAM_PORT` in `start.bat`.
-- Miners never pause → client is hitting the upstream (`:8081`) directly instead of `:8080`, or the path lacks an inference keyword.
+- Miners never pause → client is hitting the upstream (`:8081`) directly instead of `:8080`, or the request isn't a `POST` to a model-call endpoint.
 - Miners never resume → an inference stream is still open (check `active_requests`), or the proxy was killed; just restart it — startup always resumes.
