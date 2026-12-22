@@ -9,6 +9,7 @@ import ctypes
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 import httpx
 import psutil
@@ -21,6 +22,13 @@ PROXY_PORT = int(os.environ.get("PROXY_PORT", "8080"))
 UPSTREAM_PORT = int(os.environ.get("UPSTREAM_PORT", "8081"))
 UPSTREAM_URL = f"http://127.0.0.1:{UPSTREAM_PORT}"
 IDLE_TIMEOUT = 120  # seconds of no inference before resuming miners (2 min)
+# Daily quiet hours: miners stay suspended for the whole window even when no
+# inference is running. Start inclusive, end exclusive; the window may span
+# midnight (e.g. 22:00-06:00). QUIET_ENABLED=0 turns the feature off.
+QUIET_ENABLED = os.environ.get("QUIET_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+QUIET_START = os.environ.get("QUIET_START", "16:00")
+QUIET_END = os.environ.get("QUIET_END", "20:00")
+QUIET_CHECK_INTERVAL = 30  # seconds between quiet-window checks
 MINER_EXES = {
     "srbminer-multi.exe",  # vanilla SRBMiner (handoff name)
     "peakminer.exe",  # vanilla PeakMiner (handoff name)
@@ -50,6 +58,7 @@ log = logging.getLogger("miner-proxy")
 # Per-request lines come from call_dedup below; these two loggers would
 # repeat them (httpx echoes the upstream URL, uvicorn.access the client IP).
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
 
 class _CallDedup:
     """Logs one line per request. Repeats of the same non-model call are
@@ -91,6 +100,48 @@ class _CallDedup:
 call_dedup = _CallDedup()
 
 
+def _parse_quiet_time(text: str) -> int | None:
+    """'16:00', '4:30pm' or '20' -> minutes since midnight; None if invalid."""
+    t = text.strip().lower().replace(" ", "")
+    suffix = t[-2:] if t[-2:] in ("am", "pm") else ""
+    if suffix:
+        t = t[:-2]
+    try:
+        hours, _, minutes = t.partition(":")
+        h, m = int(hours), int(minutes or 0)
+    except ValueError:
+        return None
+    if suffix == "pm" and h < 12:
+        h += 12
+    elif suffix == "am" and h == 12:
+        h = 0
+    if not (0 <= h < 24 and 0 <= m < 60):
+        return None
+    return h * 60 + m
+
+
+QUIET_START_MIN = _parse_quiet_time(QUIET_START)
+QUIET_END_MIN = _parse_quiet_time(QUIET_END)
+if QUIET_ENABLED and (QUIET_START_MIN is None or QUIET_END_MIN is None
+                      or QUIET_START_MIN == QUIET_END_MIN):
+    log.warning("Invalid QUIET_START/QUIET_END (%r / %r): quiet hours disabled",
+                QUIET_START, QUIET_END)
+    QUIET_ENABLED = False
+elif QUIET_ENABLED:
+    log.info("Quiet hours %s-%s daily: miners stay suspended throughout the window",
+             QUIET_START, QUIET_END)
+
+
+def _in_quiet_hours(now: datetime) -> bool:
+    # Start inclusive, end exclusive; windows crossing midnight are allowed.
+    if not QUIET_ENABLED:
+        return False
+    t = now.hour * 60 + now.minute
+    if QUIET_START_MIN < QUIET_END_MIN:
+        return QUIET_START_MIN <= t < QUIET_END_MIN
+    return t >= QUIET_START_MIN or t < QUIET_END_MIN
+
+
 PROCESS_SUSPEND_RESUME = 0x0800
 ntdll = ctypes.WinDLL("ntdll.dll")
 kernel32 = ctypes.WinDLL("kernel32.dll")
@@ -101,6 +152,8 @@ is_paused = False
 active_requests = 0
 SWEEP_INTERVAL = 5  # re-suspend respawned miners this often while paused
 sweep_task: asyncio.Task | None = None
+quiet_active = False  # inside the daily quiet window -> miners stay suspended
+quiet_task: asyncio.Task | None = None
 
 
 def _miner_procs():
@@ -172,12 +225,12 @@ def toggle_miners(suspend: bool) -> None:
 
 async def _sweep_loop() -> None:
     # Kryptex respawns suspended miners under new PIDs; re-freeze strays
-    # until the idle cooldown resumes everything.
+    # while paused (inference cooldown or quiet hours).
     try:
         while True:
             await asyncio.sleep(SWEEP_INTERVAL)
             async with state_lock:
-                paused = is_paused and active_requests > 0
+                paused = quiet_active or (is_paused and active_requests > 0)
             if paused:
                 await asyncio.to_thread(toggle_miners, True)
     except asyncio.CancelledError:
@@ -206,10 +259,47 @@ async def schedule_resume() -> None:
     try:
         await asyncio.sleep(IDLE_TIMEOUT)
         async with state_lock:
-            if active_requests == 0 and is_paused:
+            # During quiet hours the quiet loop owns the resume: miners must
+            # stay suspended until the window ends.
+            if active_requests == 0 and is_paused and not quiet_active:
                 await asyncio.to_thread(toggle_miners, False)
                 is_paused = False
                 await _stop_sweep()
+    except asyncio.CancelledError:
+        pass
+
+
+async def _quiet_loop() -> None:
+    global quiet_active, sweep_task, is_paused
+    # Edge-triggered poll: acts only when the window state flips, so the
+    # 30 s tick can't spam suspend/resume. The first pass applies the state
+    # without announcing a (non-)transition.
+    was_in_quiet: bool | None = None
+    try:
+        while True:
+            quiet = _in_quiet_hours(datetime.now())
+            if quiet != was_in_quiet:
+                first = was_in_quiet is None
+                was_in_quiet = quiet
+                async with state_lock:
+                    if quiet:
+                        log.info("Quiet hours (%s-%s): suspending miners", QUIET_START, QUIET_END)
+                        quiet_active = True
+                        await asyncio.to_thread(toggle_miners, True)
+                        if sweep_task is None or sweep_task.done():
+                            sweep_task = asyncio.create_task(_sweep_loop())
+                    elif not first:
+                        quiet_active = False
+                        if active_requests == 0:
+                            log.info("Quiet hours over: resuming miners")
+                            await asyncio.to_thread(toggle_miners, False)
+                            is_paused = False
+                            await _stop_sweep()
+                        else:
+                            # Inference still in flight: stay paused and let the
+                            # normal idle-resume path take over.
+                            log.info("Quiet hours over, inference still running: staying paused")
+            await asyncio.sleep(QUIET_CHECK_INTERVAL)
     except asyncio.CancelledError:
         pass
 
@@ -218,13 +308,18 @@ async def schedule_resume() -> None:
 async def lifespan(app: FastAPI):
     # Unfreeze leftovers from an unclean stop: suspended processes stay
     # suspended after the proxy dies, so always start unpaused.
+    global quiet_task
     toggle_miners(suspend=False)
     app.state.client = httpx.AsyncClient(base_url=UPSTREAM_URL, timeout=None)
+    if QUIET_ENABLED:
+        quiet_task = asyncio.create_task(_quiet_loop())
     try:
         yield
     finally:
         # Graceful stop (Ctrl+C / service stop): never leave miners frozen.
         call_dedup.flush()
+        if quiet_task is not None:
+            quiet_task.cancel()
         await _stop_sweep()
         toggle_miners(suspend=False)
         await app.state.client.aclose()
@@ -237,8 +332,26 @@ app = FastAPI(title="Miner Proxy", lifespan=lifespan)
 async def proxy_status():
     call_dedup.call("GET", "_proxy/status", 200)
     async with state_lock:
-        return {"paused": is_paused, "active_requests": active_requests,
-                "idle_timeout": IDLE_TIMEOUT}
+        return {"paused": is_paused or quiet_active, "active_requests": active_requests,
+                "idle_timeout": IDLE_TIMEOUT,
+                "quiet_hours": {"enabled": QUIET_ENABLED,
+                                "window": f"{QUIET_START}-{QUIET_END}",
+                                "active": quiet_active}}
+
+
+@app.post("/_proxy/shutdown")
+async def proxy_shutdown(request: Request):
+    # Localhost-only: nothing on the LAN should be able to stop the proxy.
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1"):
+        log.warning("Shutdown request from %s rejected (localhost only)", host)
+        return JSONResponse({"error": "shutdown is localhost-only"}, status_code=403)
+    server = getattr(request.app.state, "server", None)
+    if server is None:
+        return JSONResponse({"error": "server handle unavailable"}, status_code=500)
+    log.info("Shutdown requested from localhost: resuming miners, then exiting")
+    server.should_exit = True  # uvicorn shuts down cleanly -> lifespan resumes miners
+    return JSONResponse({"ok": True})
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"])
@@ -262,7 +375,10 @@ async def proxy(request: Request, path: str):
 
     try:
         r = await client.send(req, stream=True)
-    except httpx.ConnectError:
+    except httpx.TransportError as exc:
+        # Upstream unreachable or dropped before it sent any response headers.
+        log.warning("Upstream %s %s failed: %s: %s", request.method, path,
+                    type(exc).__name__, exc)
         if is_inference:
             async with state_lock:
                 active_requests -= 1
@@ -277,6 +393,12 @@ async def proxy(request: Request, path: str):
         try:
             async for chunk in r.aiter_raw():
                 yield chunk
+        except (httpx.HTTPError, OSError) as exc:
+            # Upstream died mid-stream (crash, restart, aborted request).
+            # Response headers are already on the wire, so we can only end
+            # the stream; cleanup in finally still runs.
+            log.warning("Upstream stream interrupted: %s: %s",
+                        type(exc).__name__, exc)
         finally:
             await r.aclose()
             if is_inference:
@@ -291,4 +413,12 @@ async def proxy(request: Request, path: str):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host=PROXY_HOST, port=PROXY_PORT)
+    # Keep a Server handle on app.state so /_proxy/shutdown can request a
+    # clean exit (should_exit) instead of Ctrl+C + cmd's "Terminate batch job?".
+    server = uvicorn.Server(uvicorn.Config(app, host=PROXY_HOST, port=PROXY_PORT))
+    # Config.__init__ already applied uvicorn's dictConfig (which forces
+    # uvicorn.access back to INFO); its access lines are replaced by
+    # call_dedup's per-call lines, so silence it here.
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    app.state.server = server
+    server.run()
