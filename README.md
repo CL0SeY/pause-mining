@@ -7,6 +7,7 @@ Reverse proxy that pauses Kryptex miners while the upstream LLM API is doing inf
 - Listens on `:8080`, forwards everything to the upstream API at `127.0.0.1:8081` (configurable via `UPSTREAM_PORT`).
 - Only `POST` requests to model-call endpoints (`/chat/completions`, `/completions`, `/messages`, `/embeddings`, `/responses`) pause miners → `NtSuspendProcess` on known miner EXEs, immediately. `GET`s (models list, health, static assets) never pause.
 - Non-inference requests (models list, health checks) pass through without touching miners.
+- Request logging is deduplicated: one line per call; repeats of the same non-model call are hidden, and when the call type changes a summary line reports the count and the time span (`GET /service-worker.js repeated 6x (18:02:19 -> 18:03:19)`).
 - After the last inference stream closes, waits `IDLE_TIMEOUT` (120 s) with zero active inference requests, then `NtResumeProcess`.
 - Tracks concurrent inference requests (`active_requests`), so overlapping chat/completion calls can't trigger an early resume.
 - Startup and graceful shutdown both resume miners, so an unclean stop never leaves them frozen.

@@ -47,6 +47,49 @@ SKIP_HEADERS = {
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("miner-proxy")
+# Per-request lines come from call_dedup below; these two loggers would
+# repeat them (httpx echoes the upstream URL, uvicorn.access the client IP).
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+class _CallDedup:
+    """Logs one line per request. Repeats of the same non-model call are
+    hidden; when the call type changes, the suppressed run is summarised
+    with its count and time span (from -> to). Model calls are always
+    logged and reset the run."""
+
+    def __init__(self) -> None:
+        self._key: str | None = None
+        self._count = 0
+        self._first: datetime | None = None
+        self._last: datetime | None = None
+
+    def call(self, method: str, path: str, status: int) -> None:
+        line = f"/{path}"
+        if is_model_call(method, line):
+            self.flush()
+            log.info("%s %s %d", method, line, status)
+            return
+        now = datetime.now()
+        key = f"{method} {line}"
+        if key == self._key:
+            self._count += 1
+            self._last = now
+            return
+        self.flush()
+        log.info("%s %s %d", method, line, status)
+        self._key, self._count, self._first, self._last = key, 1, now, now
+
+    def flush(self) -> None:
+        if self._key is not None and self._count >= 2:
+            log.info("%s repeated %dx (%s -> %s)", self._key, self._count,
+                     self._first.strftime("%H:%M:%S"), self._last.strftime("%H:%M:%S"))
+        self._key = None
+        self._count = 0
+        self._first = self._last = None
+
+
+call_dedup = _CallDedup()
+
 
 PROCESS_SUSPEND_RESUME = 0x0800
 ntdll = ctypes.WinDLL("ntdll.dll")
@@ -181,6 +224,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         # Graceful stop (Ctrl+C / service stop): never leave miners frozen.
+        call_dedup.flush()
         await _stop_sweep()
         toggle_miners(suspend=False)
         await app.state.client.aclose()
@@ -191,6 +235,7 @@ app = FastAPI(title="Miner Proxy", lifespan=lifespan)
 
 @app.get("/_proxy/status")
 async def proxy_status():
+    call_dedup.call("GET", "_proxy/status", 200)
     async with state_lock:
         return {"paused": is_paused, "active_requests": active_requests,
                 "idle_timeout": IDLE_TIMEOUT}
@@ -224,6 +269,8 @@ async def proxy(request: Request, path: str):
                 if active_requests == 0:
                     resume_task = asyncio.create_task(schedule_resume())
         return JSONResponse({"error": f"cannot reach upstream at {UPSTREAM_URL}"}, status_code=502)
+
+    call_dedup.call(request.method, path, r.status_code)
 
     async def stream_and_cleanup():
         global resume_task, active_requests
